@@ -21,6 +21,7 @@ const languages = [
   'hu',
   'it',
   'is',
+  'kk',
   'ko',
   'lt',
   'lv',
