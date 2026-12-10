@@ -1216,7 +1216,7 @@ const search = async (req, res) => {
       ...pageItems.map((s) => s.ownerId),
       ...(isGiven(author) ? [author] : []),
     ])
-    res.set('Cache-Control', 'public, max-age=60')
+    res.set('Cache-Control', 'no-store')
     return res.status(200).json({
       total: ranked.length,
       page,

@@ -958,7 +958,7 @@ describe('Shares API: listing, search and moderation', () => {
       await listed(userA, {}, { hidden: true })
       const res = await search({ sort: 'recent' })
       expect(res.status).toBe(200)
-      expect(res.headers['cache-control']).toBe('public, max-age=60')
+      expect(res.headers['cache-control']).toBe('no-store')
       expect(res.body.total).toBe(3)
       expect(res.body.page).toBe(1)
       expect(res.body.limit).toBe(24)
