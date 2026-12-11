@@ -47,6 +47,9 @@ const MAX_TITLE = 100
 const MAX_DESCRIPTION = 200
 const MAX_REASON = 300
 const MAX_QUERY = 100
+const MAX_LANGUAGES = 20
+const LANG_CODE_REGEX = /^[a-z0-9_-]{2,10}$/i
+const NO_LANGUAGE = 'none'
 const MAX_SEARCH_CANDIDATES = 5000
 const DEFAULT_SEARCH_LIMIT = 24
 const MAX_SEARCH_LIMIT = 48
@@ -76,6 +79,50 @@ const cleanLang = (lang) =>
   typeof lang === 'string'
     ? lang.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 10)
     : ''
+
+// Normalized list of unique lowercase language codes ([] = no text / pictograms only), or null if invalid
+const cleanLanguages = (value) => {
+  if (!Array.isArray(value) || value.length > MAX_LANGUAGES) return null
+  const result = []
+  const seen = new Set()
+  for (const entry of value) {
+    if (typeof entry !== 'string') return null
+    const code = cleanLang(entry).toLowerCase()
+    if (!LANG_CODE_REGEX.test(code) || code === NO_LANGUAGE) return null
+    if (!seen.has(code)) {
+      seen.add(code)
+      result.push(code)
+    }
+  }
+  return result
+}
+
+const isValidLangParam = (value) =>
+  typeof value === 'string' &&
+  (value.toLowerCase() === NO_LANGUAGE || LANG_CODE_REGEX.test(value))
+
+const shareLanguages = (share) => {
+  if (Array.isArray(share.languages)) return share.languages
+  return share.lang ? [share.lang] : []
+}
+
+// Strict filter (Option B):
+// - 'none': explicitly marked as no-text (languages: []), or legacy links with no lang
+// - '<code>': links whose languages include that code, or legacy links without languages matching lang
+const langFilter = (raw) => {
+  const value = String(raw).toLowerCase()
+  if (value === NO_LANGUAGE) {
+    return {
+      $or: [
+        { languages: { $exists: true, $size: 0 } },
+        { languages: { $exists: false }, lang: { $in: [null, ''] } },
+      ],
+    }
+  }
+  return {
+    $or: [{ languages: value }, { languages: { $exists: false }, lang: value }],
+  }
+}
 
 const listedValue = (share) =>
   share.listed === undefined || share.listed === null ? null : share.listed
@@ -893,6 +940,7 @@ const mineItem = (s) => ({
   description: s.description || '',
   generator: s.generator,
   lang: s.lang,
+  languages: shareLanguages(s),
   createdAt: s.createdAt,
   lastAccessedAt: s.lastAccessedAt,
   visits: s.visits || 0,
@@ -916,10 +964,15 @@ const LIST_PROJECTION = {
 const create = async (req, res) => {
   logger.debug('EXEC create sharesController')
   const ownerId = req.user.id
-  const { data, generator, lang, images, preview } = req.body || {}
+  const { data, generator, lang, languages, images, preview } = req.body || {}
 
   if (!GENERATORS.includes(generator)) {
     return res.status(400).json({ error: 'Invalid generator' })
+  }
+  const cleanedLanguages =
+    languages !== undefined ? cleanLanguages(languages) : undefined
+  if (languages !== undefined && cleanedLanguages === null) {
+    return res.status(400).json({ error: 'Invalid languages' })
   }
   const project = decodeProject(data)
   if (!project) {
@@ -948,6 +1001,12 @@ const create = async (req, res) => {
   // the description is not part of the hash
   const description = cleanDescription(req.body.description)
   const cleanedLang = cleanLang(lang)
+  const initialLanguages =
+    cleanedLanguages !== undefined
+      ? cleanedLanguages
+      : cleanedLang
+        ? [cleanedLang.toLowerCase()]
+        : []
   // with the photos' final names: the capture is not part of the hash
   const hash = crypto
     .createHash('sha256')
@@ -962,13 +1021,14 @@ const create = async (req, res) => {
       editUrl: `${url}?edit`,
       listed: listedValue(share),
       description: share.description || '',
+      languages: shareLanguages(share),
       preview: previewUrl(share),
     })
   }
   const findExisting = () =>
     Share.findOne(
       { ownerId, hash },
-      { _id: 1, listed: 1, description: 1, preview: 1 },
+      { _id: 1, listed: 1, description: 1, preview: 1, lang: 1, languages: 1 },
     ).lean()
 
   const files = [...assets.photos, ...(assets.preview ? [assets.preview] : [])]
@@ -1013,6 +1073,7 @@ const create = async (req, res) => {
           data: dataFor(id),
           generator,
           lang: cleanedLang,
+          languages: initialLanguages,
           title,
           description,
           searchText: buildSearchText(title, description),
@@ -1050,15 +1111,18 @@ const mine = async (req, res) => {
   }
 }
 
-// owner: listed, description. admin: also hidden, on any share
+// owner: listed, description, languages. admin: also hidden, dismissReports, featured, on any share
 const update = async (req, res) => {
   const { id } = req.params
   if (!ID_REGEX.test(id)) return res.status(404).json({ error: 'Not found' })
-  const { listed, description, hidden, dismissReports, featured } =
+  const { listed, description, languages, hidden, dismissReports, featured } =
     req.body || {}
+  const cleanedLanguages =
+    languages !== undefined ? cleanLanguages(languages) : undefined
   if (
     (listed !== undefined && typeof listed !== 'boolean') ||
     (description !== undefined && typeof description !== 'string') ||
+    (languages !== undefined && cleanedLanguages === null) ||
     (hidden !== undefined && typeof hidden !== 'boolean') ||
     (dismissReports !== undefined && typeof dismissReports !== 'boolean') ||
     (featured !== undefined && typeof featured !== 'boolean')
@@ -1091,6 +1155,9 @@ const update = async (req, res) => {
     if (listed !== undefined) {
       $set.listed = listed
       if (listed && share.listed !== true) $set.listedAt = new Date()
+    }
+    if (cleanedLanguages !== undefined) {
+      $set.languages = cleanedLanguages
     }
     if (description !== undefined) {
       $set.description = cleanDescription(description)
@@ -1162,13 +1229,16 @@ const parseFeatured = (value) => {
 
 const search = async (req, res) => {
   const query = req.query || {}
-  const { generator, author } = query
+  const { generator, author, lang } = query
   if (query.q !== undefined && typeof query.q !== 'string') {
     return res.status(400).json({ error: 'Invalid q' })
   }
   const q = (query.q || '').trim().slice(0, MAX_QUERY)
   if (isGiven(generator) && !GENERATORS.includes(generator)) {
     return res.status(400).json({ error: 'Invalid generator' })
+  }
+  if (isGiven(lang) && !isValidLangParam(lang)) {
+    return res.status(400).json({ error: 'Invalid lang' })
   }
   if (
     isGiven(author) &&
@@ -1197,12 +1267,15 @@ const search = async (req, res) => {
   if (isGiven(generator)) filter.generator = generator
   if (isGiven(author)) filter.ownerId = author
   if (featuredOnly) filter.featured = true
+  const andClauses = []
+  if (isGiven(lang)) andClauses.push(langFilter(lang))
   const tokens = tokenize(normalizeText(q))
   if (tokens.length) {
-    filter.$and = tokens.map((token) => ({
-      searchText: { $regex: prefixPattern(token) },
-    }))
+    tokens.forEach((token) => {
+      andClauses.push({ searchText: { $regex: prefixPattern(token) } })
+    })
   }
+  if (andClauses.length) filter.$and = andClauses
 
   try {
     // featured first, so they are never cut by the candidates limit
@@ -1227,6 +1300,7 @@ const search = async (req, res) => {
         description: s.description || '',
         generator: s.generator,
         lang: s.lang,
+        languages: shareLanguages(s),
         createdAt: s.createdAt,
         visits: s.visits || 0,
         copies: s.copies || 0,
@@ -1367,6 +1441,7 @@ const GET_PROJECTION = {
   data: 1,
   generator: 1,
   lang: 1,
+  languages: 1,
   title: 1,
   description: 1,
   listed: 1,
@@ -1405,6 +1480,7 @@ const get = async (req, res) => {
       data,
       generator,
       lang,
+      languages: shareLanguages(share),
       title,
       description: share.description || '',
       listed: listedValue(share),
@@ -1616,6 +1692,7 @@ const adminList = async (req, res) => {
     !ADMIN_SORTS.includes(sort) ||
     (query.q !== undefined && typeof query.q !== 'string') ||
     (isGiven(query.generator) && !GENERATORS.includes(query.generator)) ||
+    (isGiven(query.lang) && !isValidLangParam(query.lang)) ||
     (isGiven(query.author) && !USER_ID_REGEX.test(query.author)) ||
     !Number.isInteger(page) ||
     page < 1 ||
@@ -1629,8 +1706,9 @@ const adminList = async (req, res) => {
     const base = {}
     if (isGiven(query.generator)) base.generator = query.generator
     if (isGiven(query.author)) base.ownerId = query.author
+    const langClause = isGiven(query.lang) ? langFilter(query.lang) : {}
     const text = await adminTextFilter((query.q || '').slice(0, 100))
-    const match = { $and: [base, text, statusFilter(status)] }
+    const match = { $and: [base, langClause, text, statusFilter(status)] }
 
     const [result] = await Share.aggregate([
       { $match: match },
@@ -1649,10 +1727,12 @@ const adminList = async (req, res) => {
     const shares = (result && result.items) || []
     const total = (result && result.total[0] && result.total[0].n) || 0
 
-    // tab counters, with the same text/type/author filters
+    // tab counters, with the same text/type/lang/author filters
     const [all, reported, hidden, listed, featured] = await Promise.all(
       ['all', 'reported', 'hidden', 'listed', 'featured'].map((s) =>
-        Share.countDocuments({ $and: [base, text, statusFilter(s)] }),
+        Share.countDocuments({
+          $and: [base, langClause, text, statusFilter(s)],
+        }),
       ),
     )
 

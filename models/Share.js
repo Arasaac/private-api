@@ -12,6 +12,8 @@ const ShareSchema = new Schema(
     data: { type: String, required: true },
     generator: { type: String, required: true },
     lang: { type: String },
+    // languages of the activity content ([] = no text / pictograms only; undefined = legacy fallback to [lang])
+    languages: { type: [String], default: undefined },
     title: { type: String, default: '' },
     // files in the link's assets folder (SHARES_ASSETS_DIR/<id>/):
     // the activity capture ('preview.webp', ...) and the author's photos
@@ -70,6 +72,7 @@ const ShareSchema = new Schema(
 ShareSchema.index({ ownerId: 1, hash: 1 }, { unique: true })
 ShareSchema.index({ ownerId: 1, createdAt: -1 })
 ShareSchema.index({ listed: 1, hidden: 1, generator: 1 })
+ShareSchema.index({ listed: 1, hidden: 1, languages: 1 })
 ShareSchema.index({ listed: 1, ownerId: 1 })
 ShareSchema.index({ listed: 1, hidden: 1, featured: 1 })
 ShareSchema.index({ hidden: 1, createdAt: -1 })

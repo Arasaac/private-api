@@ -263,6 +263,7 @@ describe('Shares API', () => {
         title: 'dos',
         generator: 'generic',
         lang: 'es',
+        languages: ['es'],
         createdAt: expect.any(String),
         lastAccessedAt: expect.any(String),
         visits: 0,
@@ -290,6 +291,7 @@ describe('Shares API', () => {
         data: body.data,
         generator: 'generic',
         lang: 'es',
+        languages: ['es'],
         title: 'Mi actividad',
         description: '',
         listed: null,
@@ -784,7 +786,15 @@ describe('Shares API: listing, search and moderation', () => {
       )
       expect(res.status).toBe(201)
       expect(Object.keys(res.body).sort()).toEqual(
-        ['description', 'editUrl', 'id', 'listed', 'preview', 'url'].sort(),
+        [
+          'description',
+          'editUrl',
+          'id',
+          'languages',
+          'listed',
+          'preview',
+          'url',
+        ].sort(),
       )
       expect(res.body.listed).toBeNull()
       expect(res.body.description.length).toBe(200)
@@ -817,6 +827,7 @@ describe('Shares API: listing, search and moderation', () => {
         editUrl: first.body.editUrl,
         listed: true,
         description: 'uno',
+        languages: ['es'],
         preview: null,
       })
       const doc = await Share.findById(first.body.id).lean()
@@ -847,6 +858,7 @@ describe('Shares API: listing, search and moderation', () => {
         description: 'Ñandú y camión',
         generator: 'generic',
         lang: 'es',
+        languages: ['es'],
         createdAt: expect.any(String),
         lastAccessedAt: expect.any(String),
         visits: 0,
@@ -971,6 +983,7 @@ describe('Shares API: listing, search and moderation', () => {
         description: 'hola',
         generator: 'generic',
         lang: 'es',
+        languages: ['es'],
         createdAt: expect.any(String),
         visits: 0,
         copies: 0,
@@ -1722,6 +1735,185 @@ describe('Shares API: listing, search and moderation', () => {
     })
   })
 
+  describe('multilingual activities and language filter', () => {
+    const adminList = (query = {}) =>
+      request(app)
+        .get('/api/shares/admin')
+        .set('Authorization', `Bearer ${admin}`)
+        .query(query)
+
+    it('POST defaults languages to [lang], accepts multiple or empty [], and validates input', async () => {
+      const def = await request(app)
+        .post('/api/shares')
+        .set('Authorization', `Bearer ${userA}`)
+        .send(
+          payload(makeProject({ n: 101 }), {
+            generator: 'bingo',
+            lang: 'fr',
+            title: 'Ferme',
+          }),
+        )
+      expect(def.status).toBe(201)
+      expect(def.body.languages).toEqual(['fr'])
+
+      const multi = await request(app)
+        .post('/api/shares')
+        .set('Authorization', `Bearer ${userA}`)
+        .send(
+          payload(makeProject({ n: 102 }), {
+            generator: 'bingo',
+            lang: 'es',
+            languages: ['ES', 'en', 'es'],
+            title: 'Bilingue',
+          }),
+        )
+      expect(multi.status).toBe(201)
+      expect(multi.body.languages).toEqual(['es', 'en'])
+
+      const noText = await request(app)
+        .post('/api/shares')
+        .set('Authorization', `Bearer ${userA}`)
+        .send(
+          payload(makeProject({ n: 103 }), {
+            generator: 'domino',
+            lang: 'es',
+            languages: [],
+            title: 'Solo pictos',
+          }),
+        )
+      expect(noText.status).toBe(201)
+      expect(noText.body.languages).toEqual([])
+
+      for (const bad of ['es', ['none'], [''], [123], ['a']]) {
+        const res = await request(app)
+          .post('/api/shares')
+          .set('Authorization', `Bearer ${userA}`)
+          .send(
+            payload(makeProject({ n: 104 }), {
+              generator: 'bingo',
+              lang: 'es',
+              languages: bad,
+            }),
+          )
+        expect(res.status).toBe(400)
+      }
+    })
+
+    it('PATCH allows owner and admin to update languages (including empty []), and rejects others or invalid values', async () => {
+      const id = await listed(userA, { lang: 'es', title: 'Animales' })
+      expect((await patch(userB, id, { languages: ['en'] })).status).toBe(403)
+      expect((await patch(userA, id, { languages: 'en' })).status).toBe(400)
+      expect((await patch(userA, id, { languages: ['none'] })).status).toBe(400)
+
+      const ownerEdit = await patch(userA, id, { languages: ['es', 'en'] })
+      expect(ownerEdit.status).toBe(200)
+      expect(ownerEdit.body.languages).toEqual(['es', 'en'])
+
+      const adminEdit = await patch(admin, id, { languages: [] })
+      expect(adminEdit.status).toBe(200)
+      expect(adminEdit.body.languages).toEqual([])
+
+      const getRes = await request(app).get(`/api/shares/${id}`)
+      expect(getRes.status).toBe(200)
+      expect(getRes.body.languages).toEqual([])
+    })
+
+    it('search filters strictly by language, handles none (no text), legacy docs, and combines with q', async () => {
+      const legacyEs = await listed(userA, {
+        lang: 'es',
+        title: 'Granja clasica',
+      })
+      await Share.updateOne({ _id: legacyEs }, { $unset: { languages: '' } })
+
+      const bilingual = await listed(userA, {
+        lang: 'es',
+        languages: ['es', 'en'],
+        title: 'Granja bilingual',
+      })
+      const noText = await listed(userA, {
+        lang: 'es',
+        languages: [],
+        title: 'Granja sin texto',
+      })
+      const french = await listed(userA, {
+        lang: 'fr',
+        languages: ['fr'],
+        title: 'Ferme',
+      })
+
+      // All languages (default)
+      expect(ids(await search()).sort()).toEqual(
+        [legacyEs, bilingual, noText, french].sort(),
+      )
+      // Strict language filter: includes legacy + bilingual, excludes no-text
+      expect(ids(await search({ lang: 'es' })).sort()).toEqual(
+        [legacyEs, bilingual].sort(),
+      )
+      expect(ids(await search({ lang: 'en' }))).toEqual([bilingual])
+      expect(ids(await search({ lang: 'fr' }))).toEqual([french])
+      // Explicit no-text filter
+      expect(ids(await search({ lang: 'none' }))).toEqual([noText])
+      // Combined with text query
+      expect(ids(await search({ lang: 'en', q: 'granja' }))).toEqual([
+        bilingual,
+      ])
+      expect(ids(await search({ lang: 'none', q: 'granja' }))).toEqual([noText])
+      // Invalid lang query
+      expect((await search({ lang: '!' })).status).toBe(400)
+
+      // Legacy doc still exposes languages: ['es'] in response
+      const res = await search({ lang: 'es' })
+      const byId = Object.fromEntries(res.body.items.map((i) => [i.id, i]))
+      expect(byId[legacyEs].languages).toEqual(['es'])
+      expect(byId[bilingual].languages).toEqual(['es', 'en'])
+    })
+
+    it('admin list filters by lang (and none) and updates tab counters accordingly', async () => {
+      const idEsEn = await listed(userA, {
+        lang: 'es',
+        languages: ['es', 'en'],
+        title: 'Uno',
+      })
+      const idNoText = await listed(userA, {
+        lang: 'es',
+        languages: [],
+        title: 'Dos',
+      })
+      const idFr = await listed(userA, {
+        lang: 'fr',
+        languages: ['fr'],
+        title: 'Trois',
+      })
+      await patch(admin, idNoText, { hidden: true })
+
+      const enRes = await adminList({ lang: 'en' })
+      expect(enRes.status).toBe(200)
+      expect(enRes.body.items.map((i) => i.id)).toEqual([idEsEn])
+      expect(enRes.body.counts).toEqual({
+        all: 1,
+        reported: 0,
+        hidden: 0,
+        listed: 1,
+        featured: 0,
+      })
+
+      const noneRes = await adminList({ lang: 'none' })
+      expect(noneRes.status).toBe(200)
+      expect(noneRes.body.items.map((i) => i.id)).toEqual([idNoText])
+      expect(noneRes.body.counts).toEqual({
+        all: 1,
+        reported: 0,
+        hidden: 1,
+        listed: 0,
+        featured: 0,
+      })
+
+      const frRes = await adminList({ lang: 'fr' })
+      expect(frRes.body.items.map((i) => i.id)).toEqual([idFr])
+      expect((await adminList({ lang: 'invalid!' })).status).toBe(400)
+    })
+  })
+
   describe('new indexes', () => {
     it('has the search indexes', async () => {
       const indexes = await Share.collection.indexes()
@@ -1730,6 +1922,13 @@ describe('Shares API: listing, search and moderation', () => {
           (i) =>
             JSON.stringify(i.key) ===
             JSON.stringify({ listed: 1, hidden: 1, generator: 1 }),
+        ),
+      ).toBe(true)
+      expect(
+        indexes.some(
+          (i) =>
+            JSON.stringify(i.key) ===
+            JSON.stringify({ listed: 1, hidden: 1, languages: 1 }),
         ),
       ).toBe(true)
       expect(
